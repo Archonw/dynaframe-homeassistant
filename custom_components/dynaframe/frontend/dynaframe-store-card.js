@@ -7,13 +7,14 @@
  *   repo: owner/my-dynaframe-store             # required, GitHub repo with the releases
  *   entity: sensor.store_downloads_total       # optional, total sensor for "downloads per day"
  *   days: 30                                   # optional
+ *   counter: https://…workers.dev/stats.json   # optional, download counter with countries (adds a "countries" column)
  *
  * Total and per-pack numbers come straight from the GitHub releases API (cached for an hour),
  * so new packs show up without any configuration. GitHub only reports running totals, so the
  * per-day chart needs a history: it reads the long-term statistics of the total sensor.
  */
 
-const STORE_CARD_VERSION = "1.2.1";
+const STORE_CARD_VERSION = "1.3.0";
 const REPO_RE = /^[\w.-]+\/[\w.-]+$/;
 const CACHE_MS = 60 * 60 * 1000;
 const STATS_MS = 15 * 60 * 1000;
@@ -107,6 +108,65 @@ function loadStore(repo, force = false) {
   return entry.pending;
 }
 
+/** Country stats from the optional download counter (tools/download-counter in the store repo). */
+const counterCache = new Map();
+const COUNTER_MS = 10 * 60 * 1000;
+
+function loadCounter(url, force = false) {
+  let entry = counterCache.get(url);
+  if (!entry) counterCache.set(url, (entry = {}));
+  if (entry.pending || (!force && entry.at && Date.now() - entry.at < COUNTER_MS)) {
+    return entry.pending || Promise.resolve(entry);
+  }
+  entry.pending = fetch(url, { cache: "no-store" })
+    .then((res) => {
+      if (!res.ok) throw new Error(`Counter ${res.status}`);
+      return res.json();
+    })
+    .then((json) => {
+      const byPack = new Map();
+      for (const r of json.packCountries || []) {
+        if (!byPack.has(r.pack)) byPack.set(r.pack, []);
+        byPack.get(r.pack).push(r);
+      }
+      entry.data = { total: json.total || 0, countries: json.countries || [], byPack };
+      entry.error = undefined;
+    })
+    .catch((err) => {
+      entry.error = err.message;
+    })
+    .then(() => {
+      entry.at = Date.now();
+      entry.pending = undefined;
+      return entry;
+    });
+  return entry.pending;
+}
+
+const flag = (cc) =>
+  /^[A-Z]{2}$/.test(cc) ? String.fromCodePoint(...[...cc].map((c) => 0x1f1a5 + c.charCodeAt(0))) : "🏳️";
+
+function countryName(cc, lang) {
+  try {
+    return new Intl.DisplayNames([lang || "en"], { type: "region" }).of(cc) || cc;
+  } catch (_) {
+    return cc;
+  }
+}
+
+/** "🇩🇪 12 · 🇮🇹 3 · +2" with the full list as tooltip. */
+function countriesHtml(list, lang, max = 3) {
+  if (!list?.length) return `<span class="none">–</span>`;
+  const num = (n) => Number(n).toLocaleString(lang);
+  const title = list.map((r) => `${countryName(r.country, lang)}: ${num(r.n)}`).join("\n");
+  const shown = list
+    .slice(0, max)
+    .map((r) => `<span class="cc">${flag(r.country)}&nbsp;${num(r.n)}</span>`)
+    .join(" ");
+  const rest = list.length > max ? ` <span class="more">+${list.length - max}</span>` : "";
+  return `<span title="${esc(title)}">${shown}${rest}</span>`;
+}
+
 const STORE_STYLE = `
   :host { display: block; }
   [hidden] { display: none !important; }
@@ -132,6 +192,11 @@ const STORE_STYLE = `
   td.name { color: var(--primary-text-color); }
   td.name .ver { color: var(--secondary-text-color); font-size: .78rem; margin-left: 4px; }
   td.n { text-align: right; font-weight: 500; color: var(--primary-text-color); font-variant-numeric: tabular-nums; white-space: nowrap; padding-left: 10px; }
+  td.countries { text-align: right; white-space: nowrap; padding-left: 12px; font-size: .82rem;
+                 color: var(--secondary-text-color); font-variant-numeric: tabular-nums; }
+  td.countries .more, td.countries .none, .countries-total .more { color: var(--secondary-text-color); }
+  th { font-size: .72rem; font-weight: 500; color: var(--secondary-text-color); text-align: right; padding: 0 0 4px 12px; }
+  .countries-total { font-size: .85rem; color: var(--secondary-text-color); margin: -6px 0 8px 58px; }
   .meter { height: 3px; border-radius: 2px; background: var(--primary-color); opacity: .45; margin-top: 3px; }
   .chart svg { display: block; width: 100%; height: 120px; overflow: visible; }
   .chart rect.bar { fill: var(--primary-color); }
@@ -162,6 +227,9 @@ class DynaframeStoreCard extends HTMLElement {
     this._days = Math.max(7, Math.min(365, Number(this._config.days) || 30));
     this._statsAt = 0;
     this._stats = undefined;
+    const counter = String(this._config.counter || "").trim();
+    this._config.counter = /^https:\/\/\S+$/.test(counter) ? counter : "";
+    this._counter = undefined;
     this._render();
     if (this.isConnected) this._load();
   }
@@ -204,9 +272,14 @@ class DynaframeStoreCard extends HTMLElement {
     if (cached) this._entry = cached;
     this._busy = true;
     this._update();
-    const entry = await loadStore(repo, force);
+    const counterUrl = this._config.counter;
+    const [entry, counter] = await Promise.all([
+      loadStore(repo, force),
+      counterUrl ? loadCounter(counterUrl, force) : Promise.resolve(undefined),
+    ]);
     if (repo !== this._config.repo) return;
     this._entry = entry;
+    this._counter = counter;
     this._busy = false;
     this._update();
   }
@@ -276,8 +349,13 @@ class DynaframeStoreCard extends HTMLElement {
             <div class="icon"><ha-icon icon="mdi:storefront"></ha-icon></div>
             <div><div class="n">–</div><div class="label">${esc(tr(hass, "Downloads gesamt", "Total downloads"))}</div></div>
           </div>
+          <div class="countries-total" ${this._config.counter ? "" : "hidden"}></div>
           <h3>${esc(tr(hass, "Downloads pro Pack", "Downloads per pack"))}</h3>
-          <table><tbody class="rows"></tbody></table>
+          <table>
+            <thead ${this._config.counter ? "" : "hidden"}><tr><th></th><th></th>
+              <th>${esc(tr(hass, "Gesamt", "Total"))}</th><th>${esc(tr(hass, "Länder", "Countries"))}</th></tr></thead>
+            <tbody class="rows"></tbody>
+          </table>
           <div class="hint packs-hint"></div>
           <h3>${esc(tr(hass, `Downloads pro Tag (${this._days} Tage)`, `Downloads per day (${this._days} days)`))}</h3>
           <div class="chart"></div>
@@ -306,7 +384,12 @@ class DynaframeStoreCard extends HTMLElement {
 
     const rows = data?.rows || [];
     const max = rows[0]?.n || 1;
-    const rowsKey = JSON.stringify(rows.map((r) => [r.id, r.n, r.version]));
+    const counter = this._config.counter ? this._counter?.data : undefined;
+    const withCountries = !!this._config.counter;
+    const rowsKey = JSON.stringify([
+      rows.map((r) => [r.id, r.n, r.version]),
+      withCountries ? [this._counter?.at, this._counter?.error] : 0,
+    ]);
     if (rowsKey !== this._rowsKey) {
       this._rowsKey = rowsKey;
       root.querySelector(".rows").innerHTML = rows
@@ -317,10 +400,22 @@ class DynaframeStoreCard extends HTMLElement {
             <td class="name">${esc(r.name)}<span class="ver">${esc(r.version)}</span>
               <div class="meter" style="width:${Math.max(2, (r.n / max) * 100)}%"></div></td>
             <td class="n">${num(r.n)}</td>
+            ${withCountries ? `<td class="countries">${countriesHtml(counter?.byPack.get(r.id), lang)}</td>` : ""}
           </tr>`,
         )
         .join("");
     }
+    const ct = root.querySelector(".countries-total");
+    if (withCountries) {
+      ct.innerHTML = this._counter?.error
+        ? `<span class="error">${esc(this._counter.error)}</span>`
+        : counter
+          ? `${esc(tr(hass, "Länder", "Countries"))} (${num(counter.total)} ${esc(
+              tr(hass, "gezählt", "counted"),
+            )}): ${countriesHtml(counter.countries, lang, 6)}`
+          : esc(tr(hass, "Lade Länder …", "Loading countries …"));
+    }
+
     const packsHint = root.querySelector(".packs-hint");
     packsHint.hidden = !!data && !error;
     packsHint.classList.toggle("error", !!error);
@@ -430,10 +525,11 @@ class DynaframeStoreCardEditor extends HTMLElement {
           repo: tr(this._hass, "GitHub-Repo des Stores (name/repo)", "Store GitHub repo (owner/repo)"),
           entity: tr(this._hass, "Gesamt-Sensor für Downloads pro Tag", "Total sensor for downloads per day"),
           days: tr(this._hass, "Tage im Diagramm", "Days in chart"),
+          counter: tr(this._hass, "Download-Zähler (stats.json-Adresse, optional)", "Download counter (stats.json URL, optional)"),
         })[s.name];
       this._form.addEventListener("value-changed", (e) => {
         const config = { ...e.detail.value };
-        for (const k of ["title", "repo", "entity"]) if (!config[k]) delete config[k];
+        for (const k of ["title", "repo", "entity", "counter"]) if (!config[k]) delete config[k];
         this.dispatchEvent(new CustomEvent("config-changed", { detail: { config }, bubbles: true, composed: true }));
       });
       this.appendChild(this._form);
@@ -445,6 +541,7 @@ class DynaframeStoreCardEditor extends HTMLElement {
       { name: "repo", required: true, selector: { text: {} } },
       { name: "entity", selector: { entity: { domain: "sensor" } } },
       { name: "days", selector: { number: { min: 7, max: 365, mode: "box" } } },
+      { name: "counter", selector: { text: { type: "url" } } },
     ];
   }
 }
