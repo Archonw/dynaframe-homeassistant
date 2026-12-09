@@ -134,6 +134,19 @@ rest:
 The first bars appear after Home Assistant has written its hourly statistics. The sensor reads
 the newest 100 releases; the card itself counts all of them.
 
+**Countries (optional).** If your store's `download_url`s go through a small download counter
+that records the country of each download (for example the Cloudflare Worker in
+[`tools/download-counter`](https://github.com/Archonw/Jans-DynaframePro-Store/tree/main/tools/download-counter)
+of Jan's store), add its `stats.json` address:
+
+```yaml
+counter: https://your-counter.example.workers.dev/stats.json
+```
+
+The card then shows the top countries under the total and a **Countries** column next to each
+pack (top 3 with flags, all countries on hover). The counter must allow cross-origin requests
+(`Access-Control-Allow-Origin`) and needs pack ids that match the release tags.
+
 ## Options
 
 *Settings → Devices & services → Dynaframe → Configure*
@@ -185,7 +198,8 @@ veröffentlichen. Dashboard bearbeiten → *Karte hinzufügen* → „Dynaframe 
 eigene Repo (`name/repo`) eintragen. Zeigt die Gesamtzahl, eine nach Downloads sortierte Tabelle
 aller Packs (neue Packs erscheinen von selbst) und „Downloads pro Tag“. Für das Tagesdiagramm
 braucht Home Assistant einen Sensor mit den Gesamt-Downloads (YAML siehe
-[oben](#store-downloads-card)), weil GitHub nur Gesamtzahlen liefert.
+[oben](#store-downloads-card)), weil GitHub nur Gesamtzahlen liefert. Mit der Option `counter` (Adresse der
+`stats.json` eines Download-Zählers) zeigt die Karte zusätzlich, aus welchen Ländern die Downloads kommen.
 
 **Passendes Theme:** Das Theme „Dynaframe“ aus [Archonw Themes](https://github.com/Archonw/ha-themes) lässt dein Dashboard wie die Dynaframe-Oberfläche aussehen.
 
